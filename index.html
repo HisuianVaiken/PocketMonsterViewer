@@ -213,7 +213,7 @@ const G = {
   lightColor: new THREE.Vector4(1, 1, 1, 1),
   coef: 0.6, glare: 0, time: 0,
 };
-const tmpM = new THREE.Matrix4(), tmpVP = new THREE.Matrix4(), tmpV3 = new THREE.Vector3();
+const tmpM = new THREE.Matrix4(), tmpVP = new THREE.Matrix4(), tmpV3 = new THREE.Vector3(), tmpOrig = new THREE.Matrix4();
 const IDENT = new THREE.Matrix4();
 
 // Transparent draw order like Unity: same queue -> back to front by the renderer's bounds centre.
@@ -279,11 +279,25 @@ mat4 _bone(float i) {
   return vs.slice(0, mi) + decl + vs.slice(mi, bi) + pro + vs.slice(bi);
 }
 
+// Unity renders into an sRGB framebuffer; the shaders do their maths in linear space, so encode on output.
+const SRGB_ENC = 'vec3 _lin2srgb(vec3 c){ c = clamp(c, vec3(0.0), vec3(1.0)); return mix(c * 12.92, 1.055 * pow(c, vec3(0.4166667)) - 0.055, step(vec3(0.0031308), c)); }\n';
+function encodeOut(src) {
+  if (!src.includes('SV_Target0')) return src;
+  const i = src.lastIndexOf('return;'); if (i < 0) return src;
+  const j = src.lastIndexOf('void main', i); if (j < 0) return src;
+  return src.slice(0, j) + SRGB_ENC + src.slice(j, i) + 'SV_Target0.rgb = _lin2srgb(SV_Target0.rgb); ' + src.slice(i);
+}
+// Mask UV translate is a tiling scroll offset: reduce modulo 1 so integer offsets are no-ops
+// (a Mirror-wrapped mask would otherwise flip its sampling at integer offsets).
+function fixMaskScroll(src) {
+  return src.replace(/vec2\(_Mask(\d)UVTranslateU, _Mask\1UVTranslateV\)/g,
+    'fract(vec2(_Mask$1UVTranslateU, _Mask$1UVTranslateV))');
+}
 function prepShader(j) {
   const types = {};
   parseUniformTypes(j.vs, types); parseUniformTypes(j.fs, types);
   const strip = x => x.replace(/^\s*#version[^\n]*\n/, '');
-  return { ...j, vs: strip(injectSkinning(j.vs)), fs: strip(j.fs), types };
+  return { ...j, vs: fixMaskScroll(strip(injectSkinning(j.vs))), fs: encodeOut(strip(j.fs)), types };
 }
 
 // ---------------------------------------------------------------- textures
@@ -299,7 +313,7 @@ function loadTex(base, info) {
   if (mem) {
     const t = new THREE.DataTexture(mem.rgba, mem.w, mem.h, THREE.RGBAFormat);
     t.flipY = false;   // ASTC rows are already in GL order
-    t.colorSpace = THREE.NoColorSpace;
+    t.colorSpace = info.srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
     t.wrapS = WRAP[info.wrapU] ?? THREE.RepeatWrapping;
     t.wrapT = WRAP[info.wrapV] ?? THREE.RepeatWrapping;
     if (info.filter === 0) { t.magFilter = THREE.NearestFilter; t.minFilter = THREE.NearestMipmapNearestFilter; }
@@ -309,7 +323,7 @@ function loadTex(base, info) {
   }
   return new Promise(res => {
     texLoader.load(base + info.file + '?v=' + (loadModel.ver || ''), t => {
-      t.colorSpace = THREE.NoColorSpace;
+      t.colorSpace = info.srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
       t.wrapS = WRAP[info.wrapU] ?? THREE.RepeatWrapping;
       t.wrapT = WRAP[info.wrapV] ?? THREE.RepeatWrapping;
       if (info.filter === 0) { t.magFilter = THREE.NearestFilter; t.minFilter = THREE.NearestMipmapNearestFilter; }
@@ -454,13 +468,24 @@ async function loadModel(name) {
     return { md, group, skin, boneTex, boneData, parts, sort, userVisible: true, driverVisible: true };
   });
 
+  // The game ships an explicit draw order for clustered transparent renderers ("_transparentClusters").
+  // Exactly concentric shells share a sort distance, so the bounds-centre sort above cannot separate
+  // them; honouring the authored order keeps e.g. a face plate visible inside a body shell.
+  for (const list of model.clusters || []) {
+    list.forEach((mi, k) => {
+      const m = meshes[mi]; if (!m) return;
+      for (const part of m.parts) part.renderOrder = 30000 + k;
+    });
+  }
+
   // animation clips
   const clips = model.animations.map(a => buildClip(a, bin, nodes));
 
   clearModel();
   scene.add(root);
   const mixer = new THREE.AnimationMixer(root);
-  current = { name, model, root, nodes, meshes, clips, mixer, disposables, action: null, clipIndex: -1, expr: {} };
+  current = { name, model, root, nodes, meshes, clips, mixer, disposables, action: null, clipIndex: -1, expr: {},
+    originNode: model.originNode >= 0 ? nodes[model.originNode] : null };
   buildUI();
   const def = model.layers.find(l => l.index === 0);
   const defClip = def ? def.states.find(s => s.name === def.default)?.clip : -1;
@@ -597,6 +622,11 @@ function onBeforeRenderMesh(renderer, scene, cam) {
   setMat(u.hlslcc_mtx4x4unity_MatrixInvV, cam.matrixWorld);
   setMat(u.hlslcc_mtx4x4glstate_matrix_projection, cam.projectionMatrix);
   setMat(u.hlslcc_mtx4x4unity_MatrixMV, tmpM.multiplyMatrices(cam.matrixWorldInverse, o2w));
+  // GroundEffect shaders project the model into the character's "Origin" frame (ground gradient + screen mask)
+  if (u.hlslcc_mtx4x4_worldToOrigin) {
+    const on = current && current.originNode;
+    setMat(u.hlslcc_mtx4x4_worldToOrigin, on ? tmpOrig.copy(on.matrixWorld).invert() : IDENT);
+  }
   if (u._WorldSpaceCameraPos) u._WorldSpaceCameraPos.value.copy(cam.position);
   if (u._WorldSpaceLightPos0) u._WorldSpaceLightPos0.value.set(G.lightDir.x, G.lightDir.y, G.lightDir.z, 0);
   if (u._LightColor0) u._LightColor0.value.copy(G.lightColor);

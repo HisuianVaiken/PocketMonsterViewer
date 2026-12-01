@@ -175,7 +175,7 @@ const params = new URLSearchParams(location.search);
 
 // ---------------------------------------------------------------- renderer / scene
 const canvas = $('c');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, stencil: true, preserveDrawingBuffer: true });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.outputColorSpace = THREE.LinearSRGBColorSpace;  // Unity shaders already output display values
 const scene = new THREE.Scene();
@@ -295,6 +295,11 @@ const BF = [THREE.ZeroFactor, THREE.OneFactor, THREE.DstColorFactor, THREE.SrcCo
   THREE.SrcAlphaSaturateFactor, THREE.OneMinusSrcAlphaFactor];
 const ZF = { 1: THREE.NeverDepth, 2: THREE.LessDepth, 3: THREE.EqualDepth, 4: THREE.LessEqualDepth, 5: THREE.GreaterDepth,
   6: THREE.NotEqualDepth, 7: THREE.GreaterEqualDepth, 8: THREE.AlwaysDepth };
+// Unity CompareFunction (1..8) / StencilOp (0..7)
+const SF = { 1: THREE.NeverStencilFunc, 2: THREE.LessStencilFunc, 3: THREE.EqualStencilFunc, 4: THREE.LessEqualStencilFunc,
+  5: THREE.GreaterStencilFunc, 6: THREE.NotEqualStencilFunc, 7: THREE.GreaterEqualStencilFunc, 8: THREE.AlwaysStencilFunc };
+const SO = [THREE.KeepStencilOp, THREE.ZeroStencilOp, THREE.ReplaceStencilOp, THREE.IncrementStencilOp, THREE.DecrementStencilOp,
+  THREE.InvertStencilOp, THREE.IncrementWrapStencilOp, THREE.DecrementWrapStencilOp];
 const BOP = [THREE.AddEquation, THREE.SubtractEquation, THREE.ReverseSubtractEquation, THREE.MinEquation, THREE.MaxEquation];
 
 // ---------------------------------------------------------------- model state
@@ -509,7 +514,18 @@ function buildMaterial(m, p, sh, texMap, mi, pi) {
   } else mat.blending = THREE.NoBlending;
   mat.colorWrite = p.colMask !== 0;
   if (p.offsetFactor || p.offsetUnits) { mat.polygonOffset = true; mat.polygonOffsetFactor = p.offsetFactor; mat.polygonOffsetUnits = p.offsetUnits; }
-  const queue = m.queue > 0 ? m.queue : (opaque ? 2000 : 3000);
+  const st = p.stencil;
+  if (st && st.comp > 0 && !params.get('nostencil')) {   // Unity CompareFunction 0 = stencil disabled
+    mat.stencilWrite = true;   // three: enables the stencil test
+    mat.stencilFunc = SF[st.comp] ?? THREE.AlwaysStencilFunc;
+    mat.stencilRef = st.ref | 0;
+    mat.stencilFuncMask = st.readMask & 255;
+    mat.stencilWriteMask = st.writeMask & 255;
+    mat.stencilZPass = SO[st.pass] ?? THREE.KeepStencilOp;
+    mat.stencilFail = SO[st.fail] ?? THREE.KeepStencilOp;
+    mat.stencilZFail = SO[st.zFail] ?? THREE.KeepStencilOp;
+  }
+  const queue = m.queue > 0 ? m.queue : p.queue > 0 ? p.queue : (opaque ? 2000 : 3000);
   mat.transparent = queue >= 2450 || !opaque;
   mat.userData = { queue, matIndex: mi, src: m };
   mat.userData.baseUniforms = Object.fromEntries(Object.entries(uniforms).filter(([k, v]) => typeof v.value === 'number').map(([k, v]) => [k, v.value]));

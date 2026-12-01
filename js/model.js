@@ -77,6 +77,17 @@ export class ShaderLib {
   }
 }
 
+// Unity "Queue" tag ("Geometry+1", "Transparent", "2450") -> render queue number, or -1
+const QUEUE_BASE = { background: 1000, geometry: 2000, alphatest: 2450, transparent: 3000, overlay: 4000 };
+function parseQueue(tag) {
+  if (!tag) return -1;
+  const m = String(tag).trim().match(/^([A-Za-z]+)?\s*([+-]\s*\d+)?$|^(\d+)$/);
+  if (!m) return -1;
+  if (m[3]) return +m[3];
+  const base = QUEUE_BASE[(m[1] || '').toLowerCase()];
+  return base === undefined ? -1 : base + (m[2] ? +m[2].replace(/\s/g, '') : 0);
+}
+
 function splitAndPatch(src) {
   const m = src.match(/#ifdef VERTEX\s*\n([\s\S]*?)\n#endif\s*\n#ifdef FRAGMENT\s*\n([\s\S]*)\n#endif\s*$/);
   if (!m) return null;
@@ -398,7 +409,9 @@ export async function buildModel(entry, base, lib) {
     const s = lib.shaders.get(pidKey(t.m_Shader.m_PathID));
     const passes = [];
     if (s) {
-      for (const p of s.pf.m_SubShaders[0].m_Passes) {
+      const ss = s.pf.m_SubShaders[0];
+      const subTags = Object.fromEntries((ss.m_Tags && ss.m_Tags.tags) || []);
+      for (const p of ss.m_Passes) {
         const st = p.m_State;
         const tags = Object.fromEntries((st.m_Tags && st.m_Tags.tags) || []);
         const lm = (tags.LIGHTMODE || '').toUpperCase();
@@ -409,9 +422,14 @@ export async function buildModel(entry, base, lib) {
         if (!f) continue;
         const sv = x => { const n = x.name; if (n && n !== '<noninit>') { if (n in floats) return floats[n]; if (n in ints) return ints[n]; } return x.val; };
         const rb = st.rtBlend0;
+        // stencil (fire / smoke: mask meshes stamp the stencil, core meshes draw only where it is set)
+        const so = st.stencilOp;
+        const stencil = so ? { comp: sv(so.comp), pass: sv(so.pass), fail: sv(so.fail), zFail: sv(so.zFail),
+          ref: st.stencilRef ? sv(st.stencilRef) : 0, readMask: st.stencilReadMask ? sv(st.stencilReadMask) : 255,
+          writeMask: st.stencilWriteMask ? sv(st.stencilWriteMask) : 255 } : null;
         passes.push({ shader: f, lightMode: lm, cull: sv(st.culling), zWrite: sv(st.zWrite), zTest: sv(st.zTest),
           src: sv(rb.srcBlend), dst: sv(rb.destBlend), srcA: sv(rb.srcBlendAlpha), dstA: sv(rb.destBlendAlpha),
-          blendOp: sv(rb.blendOp), colMask: sv(rb.colMask),
+          blendOp: sv(rb.blendOp), colMask: sv(rb.colMask), stencil, queue: parseQueue(tags.QUEUE || subTags.QUEUE),
           offsetFactor: st.offsetFactor ? sv(st.offsetFactor) : 0, offsetUnits: st.offsetUnits ? sv(st.offsetUnits) : 0 });
       }
     }

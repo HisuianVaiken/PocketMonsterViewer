@@ -1,8 +1,9 @@
 // Service worker: app shell offline + caches bundles you've already opened (bundles never change).
-const SHELL = 'wv-shell-v1', DATA = 'wv-bundles-v1';
+const SHELL = 'wv-shell-v2', DATA = 'wv-bundles-v1';
 const SHELL_FILES = ['./', './index.html', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png',
   './vendor/three/three.module.js', './vendor/three/controls/OrbitControls.js',
-  './js/unity.js', './js/astc.js', './js/model.js', './js/commonstrings.js'];
+  './js/unity.js', './js/astc.js', './js/model.js', './js/commonstrings.js',
+  './vendor/encode/gifenc.js', './vendor/encode/mp4-muxer.js', './vendor/encode/webm-muxer.js'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(SHELL).then(c => c.addAll(SHELL_FILES)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', e => { e.waitUntil(self.clients.claim()); });
 self.addEventListener('fetch', e => {

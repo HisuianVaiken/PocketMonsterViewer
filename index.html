@@ -149,6 +149,18 @@
       <div class="btns" style="margin-top:6px"><button id="bFrame">Frame model</button><button id="bShot">Screenshot</button></div>
     </section>
     <section>
+      <h2>Export animation</h2>
+      <div class="row"><label>Format</label><select id="xFormat"><option value="gif">GIF</option><option value="webm">WebM</option><option value="mp4">MP4</option></select><span></span></div>
+      <div class="row"><label>Length</label><select id="xLen"><option value="cycle">1 animation loop</option><option value="2">2 s</option><option value="4">4 s</option><option value="6">6 s</option><option value="10">10 s</option></select><span></span></div>
+      <div class="row"><label>Frame rate</label><select id="xFps"><option>15</option><option>20</option><option selected>25</option><option>30</option><option>50</option><option>60</option></select><span></span></div>
+      <div class="row"><label>Size</label><select id="xSize"><option value="view">Viewport</option><option value="512x512" selected>512 × 512</option><option value="720x720">720 × 720</option><option value="1080x1080">1080 × 1080</option><option value="1280x720">1280 × 720</option><option value="1920x1080">1920 × 1080</option></select><span></span></div>
+      <label class="check"><input type="checkbox" id="xTurn"> Turntable (one full turn)</label>
+      <label class="check"><input type="checkbox" id="xTransp"> Transparent background <small id="xTranspNote"></small></label>
+      <div class="btns" style="margin-top:6px"><button id="bExport">Export</button><button id="bExportCancel" style="display:none">Cancel</button></div>
+      <progress id="xProg" max="1" value="0" style="width:100%;margin-top:6px;display:none"></progress>
+      <div id="xMsg" class="muted" style="font-size:11px;margin-top:4px"></div>
+    </section>
+    <section>
       <h2>Meshes</h2>
       <div id="meshes" class="muted">—</div>
     </section>
@@ -878,6 +890,7 @@ function renderList() {
   list.appendChild(frag);
 }
 async function select(name) {
+  if (exporting) return;
   document.querySelectorAll('.item.sel').forEach(x => x.classList.remove('sel'));
   document.querySelector(`.item[data-name="${name}"]`)?.classList.add('sel');
   history.replaceState(null, '', '?m=' + encodeURIComponent(name));
@@ -950,8 +963,177 @@ $('bShot').onclick = () => {
   a.href = canvas.toDataURL('image/png'); a.click();
 };
 
+// ---------------------------------------------------------------- export animation (GIF / WebM / MP4)
+// Offline render: fixed time step, so the result is smooth and loops seamlessly whatever the machine speed.
+let exporting = null;   // { cancel } while an export runs (pauses the live loop)
+const yieldTask = () => new Promise(r => { const ch = new MessageChannel(); ch.port1.onmessage = () => r(); ch.port2.postMessage(0); });
+function updExportUI() {
+  const f = $('xFormat').value;
+  $('xTransp').disabled = f === 'mp4';
+  $('xTranspNote').textContent = f === 'mp4' ? '(not in MP4)' : f === 'webm' ? '(if the browser can encode alpha video)' : '';
+}
+$('xFormat').onchange = () => { $('xFps').value = $('xFormat').value === 'gif' ? '25' : '30'; updExportUI(); };
+updExportUI();
+$('bExport').onclick = () => exportAnim().catch(e => { console.error(e); $('xMsg').textContent = 'Export failed: ' + e.message; });
+$('bExportCancel').onclick = () => { if (exporting) exporting.cancel = true; };
+
+async function exportAnim(opts = {}) {
+  const c = current; if (!c || exporting) return null;
+  const fmt = opts.format || $('xFormat').value;
+  const fps = +(opts.fps || $('xFps').value);
+  const turn = opts.turntable ?? $('xTurn').checked;
+  let transparent = (opts.transparent ?? $('xTransp').checked) && fmt !== 'mp4';
+  const clip = c.clipIndex >= 0 ? c.clips[c.clipIndex] : null;
+  const sp = speed > 0 ? speed : 1;
+  const lenSel = String(opts.length || $('xLen').value);
+  let seconds = lenSel === 'cycle' ? (clip ? clip.duration / sp : 0) : +lenSel;
+  if (!(seconds > 0.05)) seconds = 4;   // bind pose / no animation: e.g. a turntable
+  const frames = Math.max(1, Math.round(seconds * fps));
+  const dt = seconds / frames;          // exact: the last frame wraps onto the first
+  // output size (even numbers: H.264 needs them)
+  let w, h; const sz = opts.size || $('xSize').value;
+  if (sz === 'view') { const v = renderer.getDrawingBufferSize(new THREE.Vector2()); w = v.x; h = v.y; }
+  else [w, h] = sz.split('x').map(Number);
+  const maxS = renderer.capabilities.maxTextureSize;
+  if (Math.max(w, h) > maxS) { const k = maxS / Math.max(w, h); w *= k; h *= k; }
+  w = Math.max(2, Math.round(w / 2) * 2); h = Math.max(2, Math.round(h / 2) * 2);
+
+  // encoder setup
+  let enc = null, muxer = null, gif = null, encErr = null, ext = fmt, note = '';
+  if (fmt === 'gif') {
+    const { GIFEncoder } = await import('./vendor/encode/gifenc.js');
+    gif = GIFEncoder();
+  } else {
+    if (typeof VideoEncoder === 'undefined') throw new Error('this browser has no WebCodecs video encoder (use a recent Chrome, Edge, Firefox or Safari), or export as GIF');
+    const lib = fmt === 'mp4' ? await import('./vendor/encode/mp4-muxer.js') : await import('./vendor/encode/webm-muxer.js');
+    const cands = fmt === 'mp4'
+      ? [['avc', 'avc1.640034'], ['avc', 'avc1.4d0034'], ['avc', 'avc1.42003e'], ['vp9', 'vp09.00.51.08'], ['av1', 'av01.0.13M.08']]
+      : [['V_VP9', 'vp09.00.51.08'], ['V_VP8', 'vp8'], ['V_AV1', 'av01.0.13M.08']];
+    const bitrate = Math.round(Math.min(40e6, Math.max(1.5e6, w * h * fps * 0.15)));
+    let pick = null;
+    for (const alpha of transparent ? ['keep', 'discard'] : ['discard']) {
+      for (const [mc, codec] of cands) {
+        if (alpha === 'keep' && mc !== 'V_VP9' && mc !== 'V_VP8') continue;
+        const cfg = { codec, width: w, height: h, bitrate, framerate: fps, alpha, latencyMode: 'quality' };
+        if (mc === 'avc') cfg.avc = { format: 'avc' };
+        try { if ((await VideoEncoder.isConfigSupported(cfg)).supported) { pick = [mc, cfg]; break; } } catch (e) {}
+      }
+      if (pick) break;
+    }
+    if (!pick) throw new Error(`no ${fmt.toUpperCase()} encoder available at ${w}×${h} in this browser`);
+    if (transparent && pick[1].alpha !== 'keep') { transparent = false; note = ' · this browser cannot encode alpha video, background kept (use GIF for transparency)'; }
+    muxer = new lib.Muxer({
+      target: new lib.ArrayBufferTarget(),
+      video: { codec: pick[0], width: w, height: h, frameRate: fps, ...(fmt === 'webm' && transparent ? { alpha: true } : {}) },
+      ...(fmt === 'mp4' ? { fastStart: 'in-memory' } : {}),
+      firstTimestampBehavior: 'offset',
+    });
+    enc = new VideoEncoder({ output: (chunk, meta) => muxer.addVideoChunk(chunk, meta), error: e => { encErr = e; } });
+    enc.configure(pick[1]);
+  }
+
+  // take over the renderer
+  const ex = exporting = { cancel: false };
+  const saved = { pr: renderer.getPixelRatio(), grid: grid.visible, rot: c.root.rotation.y, time: G.time, playing };
+  const cap = document.createElement('canvas'); cap.width = w; cap.height = h;
+  const ctx = cap.getContext('2d', { willReadFrequently: true });
+  $('bExport').disabled = true; $('bExportCancel').style.display = ''; $('xProg').style.display = ''; $('xProg').value = 0;
+  $('xMsg').textContent = '';
+  $('status').textContent = 'Exporting…'; $('status').style.display = '';
+  let out = null;
+  try {
+    renderer.setPixelRatio(1); renderer.setSize(w, h, false);
+    camera.aspect = w / h; camera.updateProjectionMatrix();
+    if (transparent) grid.visible = false;
+    playClip(c.clipIndex);   // restart the clip (and always-on layers) from t = 0
+    c.mixer.update(0);
+    const t0 = G.time, gifDelay = dt * 1000;
+    let a = null, b = null;
+    for (let i = 0; i < frames; i++) {
+      if (ex.cancel) break;
+      if (encErr) throw encErr;
+      // pose for frame i
+      if (i > 0) c.mixer.update(dt * sp);
+      G.time = t0 + i * dt;
+      applyExpressions(); applyDrivers(); updateBones();
+      if (turn) c.root.rotation.y = saved.rot + Math.PI * 2 * i / frames;
+      else if ($('vRotate').checked) c.root.rotation.y = saved.rot + 0.5 * i * dt;
+      if ($('lFollow').checked) G.lightDir.copy(G.lightLocal).applyQuaternion(camera.quaternion).normalize();
+      else G.lightDir.copy(G.lightLocal).normalize();
+      // render + read back
+      let rgba;
+      if (transparent) {
+        // difference matting: render on black and on white; alpha = 1 - (white - black)
+        renderer.setClearColor(0x000000, 1); renderer.render(scene, camera);
+        ctx.drawImage(canvas, 0, 0, w, h); a = ctx.getImageData(0, 0, w, h).data;
+        renderer.setClearColor(0xffffff, 1); renderer.render(scene, camera);
+        ctx.drawImage(canvas, 0, 0, w, h); b = ctx.getImageData(0, 0, w, h).data;
+        rgba = new Uint8ClampedArray(w * h * 4);
+        for (let p = 0; p < rgba.length; p += 4) {
+          const al = 255 - ((b[p] - a[p]) + (b[p + 1] - a[p + 1]) + (b[p + 2] - a[p + 2])) / 3;
+          if (al <= 0) continue;
+          const k = 255 / al;
+          rgba[p] = a[p] * k; rgba[p + 1] = a[p + 1] * k; rgba[p + 2] = a[p + 2] * k; rgba[p + 3] = al;
+        }
+      } else {
+        renderer.setClearColor($('bg').value, 1); renderer.render(scene, camera);
+        if (gif) { ctx.drawImage(canvas, 0, 0, w, h); rgba = ctx.getImageData(0, 0, w, h).data; }
+      }
+      // encode
+      if (gif) {
+        const { quantize, applyPalette } = await import('./vendor/encode/gifenc.js');
+        const format = transparent ? 'rgba4444' : 'rgb565';
+        const palette = quantize(rgba, 256, transparent ? { format, oneBitAlpha: true, clearAlpha: true, clearAlphaThreshold: 127 } : { format });
+        const index = applyPalette(rgba, palette, format);
+        const ti = transparent ? palette.findIndex(p => p[3] === 0) : -1;
+        gif.writeFrame(index, w, h, { palette, delay: gifDelay, repeat: 0, transparent: ti >= 0, transparentIndex: Math.max(ti, 0), dispose: transparent ? 2 : -1 });
+      } else {
+        const ts = Math.round(i * dt * 1e6), dur = Math.round(dt * 1e6);
+        const vf = transparent
+          ? new VideoFrame(rgba, { format: 'RGBA', codedWidth: w, codedHeight: h, timestamp: ts, duration: dur })
+          : new VideoFrame(canvas, { timestamp: ts, duration: dur });
+        enc.encode(vf, { keyFrame: i % Math.max(1, Math.round(fps * 2)) === 0 });
+        vf.close();
+        while (enc.encodeQueueSize > 4) await yieldTask();
+      }
+      $('xProg').value = (i + 1) / frames;
+      $('status').textContent = `Exporting ${fmt.toUpperCase()}… ${Math.round((i + 1) / frames * 100)}%`;
+      await yieldTask();
+    }
+    if (!ex.cancel) {
+      let bytes, mime;
+      if (gif) { gif.finish(); bytes = gif.bytes(); mime = 'image/gif'; }
+      else { await enc.flush(); if (encErr) throw encErr; muxer.finalize(); bytes = muxer.target.buffer; mime = fmt === 'mp4' ? 'video/mp4' : 'video/webm'; }
+      out = new Blob([bytes], { type: mime });
+      const name = `${c.name}${clip ? '_' + clip.name : ''}${turn ? '_turntable' : ''}.${ext}`.replace(/[^\w.\-]+/g, '_');
+      if (!opts.noDownload) {
+        const url = URL.createObjectURL(out);
+        const el = document.createElement('a'); el.href = url; el.download = name; el.click();
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+      }
+      $('xMsg').textContent = `${name} · ${w}×${h} · ${frames} frames · ${(out.size / 1048576).toFixed(2)} MB${note}`;
+    } else $('xMsg').textContent = 'Export cancelled.';
+  } finally {
+    if (enc && enc.state !== 'closed') try { enc.close(); } catch (e) {}
+    renderer.setPixelRatio(saved.pr); resize();
+    renderer.setClearColor($('bg').value, 1);
+    grid.visible = saved.grid;
+    c.root.rotation.y = saved.rot;
+    G.time = saved.time;
+    if (current === c) playClip(c.clipIndex);
+    playing = saved.playing;
+    clock.getDelta();
+    exporting = null;
+    $('bExport').disabled = false; $('bExportCancel').style.display = 'none'; $('xProg').style.display = 'none';
+    $('status').style.display = 'none';
+  }
+  return out;
+}
+window.__exportAnim = exportAnim;   // scripting / automation hook
+
 // ---------------------------------------------------------------- loop
 function tick() {
+  if (exporting) { requestAnimationFrame(tick); return; }   // the export drives the renderer
   const dt = Math.min(clock.getDelta(), 0.1);
   G.time += dt;
   if (current) {

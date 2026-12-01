@@ -497,10 +497,14 @@ export async function buildModel(entry, base, lib) {
     if (mats.length > h.subs.length && subs.length) {
       mats.slice(h.subs.length).forEach((m, k) => { const e = { ...subs[subs.length - 1] }; e.material = exportMat(ro, m); e.slot = h.subs.length + k; subs.push(e); });
     }
+    // bounds centre used by Unity to sort transparent renderers (back to front):
+    // SkinnedMeshRenderer.m_AABB is relative to the root bone, a plain mesh's m_LocalAABB to its node
+    const ab = (skin && r.m_AABB) ? r.m_AABB : mesh.m_LocalAABB;
+    const sortCenter = ab && ab.m_Center ? [-ab.m_Center.x, ab.m_Center.y, ab.m_Center.z] : [0, 0, 0];
     rendererIndex.set(keyOf(ro), meshesOut.length);
     meshesOut.push({ name: mesh.m_Name, node: g ? (goNode.get(keyOf(g)) ?? 0) : 0, enabled: r.m_Enabled !== 0 && r.m_Enabled !== false,
       vertexCount: nv, attributes: attrs, submeshes: subs, skin,
-      rootBone: skin ? (nodeForTransform(ro, r.m_RootBone) ?? -1) : -1 });
+      rootBone: skin ? (nodeForTransform(ro, r.m_RootBone) ?? -1) : -1, sortCenter });
   }
   if (!meshesOut.length) throw new Error('no meshes found');
 

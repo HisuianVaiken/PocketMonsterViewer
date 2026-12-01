@@ -216,6 +216,24 @@ const G = {
 const tmpM = new THREE.Matrix4(), tmpVP = new THREE.Matrix4(), tmpV3 = new THREE.Vector3();
 const IDENT = new THREE.Matrix4();
 
+// Transparent draw order like Unity: same queue -> back to front by the renderer's bounds centre.
+// (three's default uses each object's origin, which is the same for every skinned mesh.)
+const _sortV = new THREE.Vector3();
+scene.onBeforeRender = (r, s, cam) => {
+  if (!current) return;
+  for (const m of current.meshes) {
+    _sortV.copy(m.sort.center).applyMatrix4(m.sort.anchor.matrixWorld);
+    m.sort.dist = _sortV.distanceToSquared(cam.position);
+  }
+};
+renderer.setTransparentSort((a, b) => {
+  if (a.groupOrder !== b.groupOrder) return a.groupOrder - b.groupOrder;
+  if (a.renderOrder !== b.renderOrder) return a.renderOrder - b.renderOrder;
+  const da = a.object.userData.sort ? a.object.userData.sort.dist : 0, db = b.object.userData.sort ? b.object.userData.sort.dist : 0;
+  if (da !== db) return db - da;   // farther first
+  return a.id - b.id;
+});
+
 // ---------------------------------------------------------------- shader handling
 const shaderCache = new Map();
 async function getShader(file) {
@@ -411,6 +429,9 @@ async function loadModel(name) {
       disposables.push(boneTex);
     }
     const parts = [];
+    // Unity-style transparent sorting key: renderer bounds centre (relative to root bone / node)
+    const sort = { anchor: (md.rootBone >= 0 ? nodes[md.rootBone] : nodes[md.node]) || root,
+      center: new THREE.Vector3().fromArray(md.sortCenter || [0, 0, 0]), dist: 0 };
     for (const sm of md.submeshes) {
       const g = geo.clone();   // shares attribute arrays
       for (const k of Object.keys(geo.attributes)) g.setAttribute(k, geo.getAttribute(k));
@@ -421,7 +442,7 @@ async function loadModel(name) {
         const mesh = new THREE.Mesh(g, mat);
         mesh.frustumCulled = false;
         mesh.renderOrder = mat.userData.queue * 10 + pi;
-        mesh.userData = { skinned: !!skin, node: nodes[md.node], boneTex, submesh: sm };
+        mesh.userData = { skinned: !!skin, node: nodes[md.node], boneTex, submesh: sm, sort };
         mesh.onBeforeRender = onBeforeRenderMesh;
         if (params.get('nm')) { mesh.material = new THREE.MeshNormalMaterial(); mesh.onBeforeRender = () => {}; }
         if (params.get('solo') != null && sm.material !== +params.get('solo')) mesh.visible = false;
@@ -430,7 +451,7 @@ async function loadModel(name) {
       });
     }
     root.add(group);
-    return { md, group, skin, boneTex, boneData, parts, userVisible: true, driverVisible: true };
+    return { md, group, skin, boneTex, boneData, parts, sort, userVisible: true, driverVisible: true };
   });
 
   // animation clips

@@ -249,9 +249,13 @@ function decodeClip(t, pathOfHash) {
   const mc = t.m_MuscleClip; const cd = mc.m_Clip.data;
   const start = mc.m_StartTime, stop = mc.m_StopTime;
   const dur = Math.max(stop - start, 1e-4);
-  const rate = Math.min(Math.max(t.m_SampleRate || 30, 15), 30);
+  // resample at the clip's own frame rate: its keys lie on this grid (30 or 60 fps), so one-frame transitions keep
+  // their length and stay in phase with stepped drivers (halving 60 fps clips smeared the smoke collapse)
+  const rate = Math.min(Math.max(t.m_SampleRate || 30, 15), 60);
   const nf = Math.max(2, Math.floor(dur * rate + 1e-4) + 1);
-  const times = new Float64Array(nf); for (let i = 0; i < nf; i++) times[i] = start + (stop - start) * i / (nf - 1);
+  // nudge past float32 key times (0.616666675 is stored for frame 37, 37/60 evaluates to 0.616666652) so a sample
+  // lands on its own key, not on the previous one: stepped curves would otherwise switch a frame late
+  const times = new Float64Array(nf); for (let i = 0; i < nf; i++) times[i] = start + (stop - start) * i / (nf - 1) + 1e-6;
   const S = cd.m_StreamedClip.curveCount, D = cd.m_DenseClip.m_CurveCount;
   const constant = cd.m_ConstantClip.data; const C = constant.length;
   const streamed = S ? decodeStreamed(cd.m_StreamedClip.data) : new Map();

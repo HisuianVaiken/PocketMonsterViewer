@@ -187,7 +187,12 @@ const params = new URLSearchParams(location.search);
 
 // ---------------------------------------------------------------- renderer / scene
 const canvas = $('c');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, stencil: true, preserveDrawingBuffer: true });
+// Unity presents an opaque back buffer: the alpha a shader writes is blended but never composited with anything.
+// three.js always creates an alpha (premultiplied) drawing buffer, so fragments whose alpha is 0 let the page show
+// through — the game's opaque materials sample atlases whose background alpha is 0 (eye / body maps), which drew
+// visible seams. Create the context ourselves so the drawing buffer has no alpha, like Unity's swap chain.
+const gl = canvas.getContext('webgl2', { alpha: false, antialias: true, stencil: true, preserveDrawingBuffer: true });
+const renderer = new THREE.WebGLRenderer({ canvas, context: gl, antialias: true, stencil: true, preserveDrawingBuffer: true });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.outputColorSpace = THREE.LinearSRGBColorSpace;  // Unity shaders already output display values
 const scene = new THREE.Scene();
@@ -293,20 +298,33 @@ function fixMaskScroll(src) {
   return src.replace(/vec2\(_Mask(\d)UVTranslateU, _Mask\1UVTranslateV\)/g,
     'fract(vec2(_Mask$1UVTranslateU, _Mask$1UVTranslateV))');
 }
+// MSAA shades a partially covered edge pixel once, at its centre — even when that centre lies just outside the
+// triangle — so varyings are extrapolated there and an atlas UV can wrap into a neighbouring region (the smoke
+// mask's top edge met the white sliver of the row below it and left a faint line). Evaluate varyings at covered
+// samples instead; nothing inside a triangle changes.
+const centroidVaryings = (src, kw) => src.replace(new RegExp('^' + kw + '\\s+', 'gm'), 'centroid ' + kw + ' ');
 function prepShader(j) {
   const types = {};
   parseUniformTypes(j.vs, types); parseUniformTypes(j.fs, types);
   const strip = x => x.replace(/^\s*#version[^\n]*\n/, '');
-  return { ...j, vs: fixMaskScroll(strip(injectSkinning(j.vs))), fs: encodeOut(strip(j.fs)), types };
+  return { ...j, vs: fixMaskScroll(centroidVaryings(strip(injectSkinning(j.vs)), 'out')), fs: centroidVaryings(encodeOut(strip(j.fs)), 'in'), types };
 }
 
 // ---------------------------------------------------------------- textures
 const texLoader = new THREE.TextureLoader();
-const WHITE = makeSolid(255, 255, 255, 255), BLACK = makeSolid(0, 0, 0, 255), GREY = makeSolid(128, 128, 128, 255), BUMP = makeSolid(128, 128, 255, 255);
-function makeSolid(r, g, b, a) {
+function makeSolid(r, g, b, a, srgb = false) {
   const t = new THREE.DataTexture(new Uint8Array([r, g, b, a]), 1, 1);
-  t.needsUpdate = true; return t;
+  t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace; t.needsUpdate = true; return t;
 }
+// An unassigned texture property is bound to one of Unity's built-in textures, picked by the property's default name
+// (Texture2D.whiteTexture etc.): white (1,1,1,1), black (0,0,0,0) — transparent! — gray (0.5,0.5,0.5,0.5, sRGB), bump
+// (0.5,0.5,1,1); an empty or unknown name falls back to gray. The alpha matters: MT/StandardGen9 blends its sphere map
+// by mask × _SphereMapTex.a, so a material without a sphere map must contribute nothing there, not blend its surface
+// to opaque black (that turned Iron Thorns' orange wings black except for one stripe).
+const DEFAULT_TEX = { white: makeSolid(255, 255, 255, 255), black: makeSolid(0, 0, 0, 0), gray: makeSolid(128, 128, 128, 128, true),
+  bump: makeSolid(128, 128, 255, 255), red: makeSolid(255, 0, 0, 255) };
+const defaultTex = name => DEFAULT_TEX[String(name || '').toLowerCase()] || DEFAULT_TEX.gray;
+const WHITE = DEFAULT_TEX.white;
 const WRAP = [THREE.RepeatWrapping, THREE.ClampToEdgeWrapping, THREE.MirroredRepeatWrapping, THREE.ClampToEdgeWrapping];
 function loadTex(base, info) {
   const mem = BUILT && BUILT.textures.get(info.file);
@@ -531,7 +549,7 @@ function buildMaterial(m, p, sh, texMap, mi, pi) {
     if (info.type.startsWith('sampler')) {
       const t = m.textures[u];
       if (t && t.tex) v = texMap.get(t.tex.file);
-      else { const d = (defs[u] && defs[u].tex) || 'white'; v = d === 'black' ? BLACK : d === 'grey' || d === 'gray' ? GREY : d === 'bump' ? BUMP : WHITE; }
+      else v = defs[u] ? defaultTex(defs[u].tex) : WHITE;   // no shader property (built-in samplers): plain white
     } else if (u.endsWith('_ST') && m.textures[u.slice(0, -3)]) {
       v = new THREE.Vector4(...m.textures[u.slice(0, -3)].st);
     } else if (u.endsWith('_ST')) {
@@ -540,7 +558,12 @@ function buildMaterial(m, p, sh, texMap, mi, pi) {
       const t = m.textures[u.slice(0, -10)]; const w = t?.tex?.w || 1, h = t?.tex?.h || 1;
       v = new THREE.Vector4(1 / w, 1 / h, w, h);
     } else if (u in m.colors || (defs[u] && (defs[u].type === 0 || defs[u].type === 1))) {
-      const c = m.colors[u] || defs[u].value;
+      // In Linear color space, Unity converts Color properties (type 0) from sRGB to linear RGB
+      // before uploading to the shader; Vector properties (type 1) and alpha stay untouched.
+      const raw = m.colors[u] || defs[u].value;
+      const isColor = defs[u] ? defs[u].type === 0 : true;
+      const srgb2lin = x => x <= 0 ? x : x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+      const c = isColor ? [srgb2lin(raw[0]), srgb2lin(raw[1]), srgb2lin(raw[2]), raw[3]] : raw;
       v = sizeVec(info.type, c);
     } else if (u in m.floats) {
       v = m.floats[u];
@@ -551,7 +574,7 @@ function buildMaterial(m, p, sh, texMap, mi, pi) {
     }
     uniforms[u] = { value: v };
   }
-  uniforms.u_boneTex = { value: BLACK };
+  uniforms.u_boneTex = { value: DEFAULT_TEX.black };   // 1x1 stand-in, never sampled while u_skinned == 0
   uniforms.u_skinned = { value: 0 };
 
   const mat = new THREE.RawShaderMaterial({ vertexShader: sh.vs, fragmentShader: sh.fs, uniforms, glslVersion: THREE.GLSL3 });
@@ -639,7 +662,7 @@ function onBeforeRenderMesh(renderer, scene, cam) {
   if (u._ScreenParams) { const s = renderer.getSize(tmpV3); u._ScreenParams.value.set(s.x, s.y, 1 + 1 / s.x, 1 + 1 / s.y); }
   u.u_skinned.value = d.skinned && !params.get('noskin') ? 1 : 0;
   this.material.uniformsNeedUpdate = true;   // materials are shared between meshes: force per-draw upload
-  u.u_boneTex.value = d.boneTex || BLACK;
+  u.u_boneTex.value = d.boneTex || DEFAULT_TEX.black;
 }
 function setMat(u, m) { if (u) { if (u.value.isMatrix4) u.value.copy(m); else u.value = m.elements; } }
 
@@ -647,7 +670,9 @@ function setMat(u, m) { if (u) { if (u.value.isMatrix4) u.value.copy(m); else u.
 const ONE_KEY = new Float32Array([0]);
 function buildClip(a, bin, nodes) {
   const n = a.frames, dt = a.duration / Math.max(1, n - 1);
-  const times = new Float32Array(n); for (let i = 0; i < n; i++) times[i] = i * dt;
+  // key times are Float32 (frame 37 -> 0.6166666746, while 37/60 evaluates to 0.6166666667): start each a hair
+  // early so a query at the frame time already sees it; stepped tracks (atlas phases, visibility) would switch late
+  const times = new Float32Array(n); for (let i = 0; i < n; i++) times[i] = i * dt - 1e-6;
   const tracks = [];
   for (const t of a.tracks) {
     const node = nodes[t.node]; if (!node) continue;
@@ -731,7 +756,9 @@ function applyExpressions() {
 }
 
 // Game script emulation: UV translate drivers + renderer visibility drivers
-const UV_MAP = { ColorUVTranslate: '_ColorBase', Layer1UVTranslate: '_Layer1Base' };
+// "Trans" is the smoke mask shader's driver node ("CusAnimMat_<mat>_UV_Trans"): it steps the mask atlas by whole
+// cells (node x * 100 = cells), selecting the grow/decay frame of the billboard clouds and tail wedges.
+const UV_MAP = { ColorUVTranslate: '_ColorBase', Layer1UVTranslate: '_Layer1Base', Trans: '_Mask0UVTranslate' };
 function applyDrivers() {
   const c = current; if (!c) return;
   for (const d of c.model.uvDrivers) {
@@ -758,10 +785,12 @@ function applyDrivers() {
             if (u[pre + 'U']) u[pre + 'U'].value = node.scale.x;
             if (u[pre + 'V']) u[pre + 'V'].value = node.scale.y;
           } else {
-            // Maya-style texture placement: offset = -translate * repeat (uvScale = the material tiling)
+            // UV translate driver: offset = translate (Unity space) × 100 × uvScale (uvScale = the material tiling), with the
+            // node's sign. Atlas steps (blink: ±1 / ±0.5) are sign-symmetric, the iris layer is not: pm0157_00_41's left eye
+            // shows its iris in the back half of the opening in the game, which only the positive sign reproduces.
             const sx = d.uvScale[0] || 1, sy = d.uvScale[1] || 1;
-            if (u[pre + 'U']) u[pre + 'U'].value = (base[pre + 'U'] || 0) - ux * sx;
-            if (u[pre + 'V']) u[pre + 'V'].value = (base[pre + 'V'] || 0) - uy * sy;
+            if (u[pre + 'U']) u[pre + 'U'].value = (base[pre + 'U'] || 0) + ux * sx;
+            if (u[pre + 'V']) u[pre + 'V'].value = (base[pre + 'V'] || 0) + uy * sy;
           }
           break;
         }

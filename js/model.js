@@ -249,9 +249,13 @@ function decodeClip(t, pathOfHash) {
   const mc = t.m_MuscleClip; const cd = mc.m_Clip.data;
   const start = mc.m_StartTime, stop = mc.m_StopTime;
   const dur = Math.max(stop - start, 1e-4);
-  const rate = Math.min(Math.max(t.m_SampleRate || 30, 15), 30);
+  // resample at the clip's own frame rate: its keys lie on this grid (30 or 60 fps), so one-frame transitions keep
+  // their length and stay in phase with stepped drivers (halving 60 fps clips smeared the smoke collapse)
+  const rate = Math.min(Math.max(t.m_SampleRate || 30, 15), 60);
   const nf = Math.max(2, Math.floor(dur * rate + 1e-4) + 1);
-  const times = new Float64Array(nf); for (let i = 0; i < nf; i++) times[i] = start + (stop - start) * i / (nf - 1);
+  // nudge past float32 key times (0.616666675 is stored for frame 37, 37/60 evaluates to 0.616666652) so a sample
+  // lands on its own key, not on the previous one: stepped curves would otherwise switch a frame late
+  const times = new Float64Array(nf); for (let i = 0; i < nf; i++) times[i] = start + (stop - start) * i / (nf - 1) + 1e-6;
   const S = cd.m_StreamedClip.curveCount, D = cd.m_DenseClip.m_CurveCount;
   const constant = cd.m_ConstantClip.data; const C = constant.length;
   const streamed = S ? decodeStreamed(cd.m_StreamedClip.data) : new Map();
@@ -381,7 +385,8 @@ export async function buildModel(entry, base, lib) {
       const rgba = decodeASTC(data, t.m_Width, t.m_Height, fmt[0], fmt[1]);
       const ts = t.m_TextureSettings || {};
       const wm = ts.m_WrapMode || 0;
-      info = { file: 'tex:' + k, name: t.m_Name, w: t.m_Width, h: t.m_Height, wrapU: ts.m_WrapU ?? wm, wrapV: ts.m_WrapV ?? wm, filter: ts.m_FilterMode ?? 1 };
+      info = { file: 'tex:' + k, name: t.m_Name, w: t.m_Width, h: t.m_Height, wrapU: ts.m_WrapU ?? wm, wrapV: ts.m_WrapV ?? wm, filter: ts.m_FilterMode ?? 1,
+        srgb: t.m_ColorSpace === 1 };
       textures.set(info.file, { rgba, w: t.m_Width, h: t.m_Height });
     } catch (e) { console.warn('texture', t.m_Name, e.message); }
     texDone.set(k, info);
@@ -509,7 +514,8 @@ export async function buildModel(entry, base, lib) {
   if (!meshesOut.length) throw new Error('no meshes found');
 
   // ---------------- game scripts
-  const uvDrivers = [], visDrivers = [], layers = []; const clipStateName = new Map();
+  const uvDrivers = [], visDrivers = [], layers = [], clusters = []; const clipStateName = new Map();
+  let originNode = -1;   // "_orginTransform": the node GroundEffect shaders use for hlslcc_mtx4x4_worldToOrigin
   for (const o of objs) {
     if (o.classID !== CID.MonoBehaviour) continue;
     let t; try { t = rd(o); } catch (e) { continue; }
@@ -522,6 +528,7 @@ export async function buildModel(entry, base, lib) {
         }
       }
     }
+    if (originNode < 0 && t._orginTransform) { const on = nodeForTransform(o, t._orginTransform); if (on !== undefined) originNode = on; }
     for (const rv of t._rendererVisibilities || []) {
       const n = nodeForTransform(o, rv.transform); const rO = resolve(o, rv.renderer); const mi = rO ? rendererIndex.get(keyOf(rO)) : undefined;
       if (n !== undefined && mi !== undefined) visDrivers.push({ mesh: mi, node: n });
@@ -529,6 +536,11 @@ export async function buildModel(entry, base, lib) {
     for (const vg of t._visibilityGroups || []) {
       const n = vg.transform ? nodeForTransform(o, vg.transform) : undefined;
       for (const rr of vg.renderers || []) { const rO = resolve(o, rr); const mi = rO ? rendererIndex.get(keyOf(rO)) : undefined; if (n !== undefined && mi !== undefined) visDrivers.push({ mesh: mi, node: n }); }
+    }
+    for (const c of t._transparentClusters || []) {
+      const list = [];
+      for (const rp of c.renderers || []) { const rO = resolve(o, rp); const mi = rO ? rendererIndex.get(keyOf(rO)) : undefined; if (mi !== undefined) list.push(mi); }
+      if (list.length > 1) clusters.push(list);
     }
     for (const L of t.layers || []) {
       const states = (L.states || []).map(st => { const c = resolve(o, st.clip); const ck = c ? keyOf(c) : null; if (ck && !clipStateName.has(ck)) clipStateName.set(ck, st.name); return { name: st.name, clip: ck }; });
@@ -565,6 +577,6 @@ export async function buildModel(entry, base, lib) {
   for (const n of nodes) delete n._go;
 
   const model = { version: 6, name: entry.name, group: entry.group, nodes, meshes: meshesOut, materials, animations, layers,
-    uvDrivers, visDrivers, tris: totalTris };
+    uvDrivers, visDrivers, originNode, clusters, tris: totalTris };
   return { model, bin: bb.build(), textures, shaders: lib.files };
 }

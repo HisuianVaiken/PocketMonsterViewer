@@ -528,6 +528,7 @@ function buildMaterial(m, p, sh, texMap, mi, pi) {
   }
   uniforms.u_boneTex = { value: BLACK };
   uniforms.u_skinned = { value: 0 };
+  if (params.get('noemi') && uniforms._EmissionMaskUse) uniforms._EmissionMaskUse.value = 0;
 
   const mat = new THREE.RawShaderMaterial({ vertexShader: sh.vs, fragmentShader: sh.fs, uniforms, glslVersion: THREE.GLSL3 });
   mat.name = m.name + (pi ? ` (pass ${pi})` : '');
@@ -585,13 +586,15 @@ function defaultBuiltin(info) {
 }
 
 // per-draw Unity built-ins
-const _w2o = new THREE.Matrix4();
+const _w2o = new THREE.Matrix4(), _wto = new THREE.Matrix4();
 function onBeforeRenderMesh(renderer, scene, cam) {
   const u = this.material.uniforms;
   const d = this.userData;
   const o2w = d.skinned ? IDENT : d.node.matrixWorld;
   setMat(u.hlslcc_mtx4x4unity_ObjectToWorld, o2w);
   if (u.hlslcc_mtx4x4unity_WorldToObject) setMat(u.hlslcc_mtx4x4unity_WorldToObject, _w2o.copy(o2w).invert());
+  // MT/GroundEffect: world -> model origin (ground), the shader fades the effect by height above it (y * 100 = cm)
+  if (u.hlslcc_mtx4x4_worldToOrigin) setMat(u.hlslcc_mtx4x4_worldToOrigin, _wto.copy(current ? current.root.matrixWorld : IDENT).invert());
   setMat(u.hlslcc_mtx4x4unity_MatrixVP, tmpVP.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse));
   setMat(u.hlslcc_mtx4x4unity_MatrixV, cam.matrixWorldInverse);
   setMat(u.hlslcc_mtx4x4unity_MatrixInvV, cam.matrixWorld);
@@ -711,6 +714,18 @@ function applyDrivers() {
       if (part.userData.submesh.slot !== d.slot) continue;
       const u = part.material.uniforms, base = part.material.userData.baseUniforms;
       if (!u || !base) continue;
+      if (d.propertyType === 6) {
+        // texture offset driver (MaskUVTrans -> _GourndEffectMaskTex_ST.zw, sampled as (uv - zw) * xy)
+        const stName = Object.keys(u).find(k => k === '_' + d.property.replace(/UVTrans$/, '') + 'Tex_ST')
+          || Object.keys(u).find(k => /MaskTex_ST$/.test(k) && /^Mask/.test(d.property));
+        const st = stName && u[stName].value;
+        if (st && st.isVector4) {
+          const b = part.material.userData.baseST || (part.material.userData.baseST = {});
+          if (!b[stName]) b[stName] = st.clone();
+          st.z = b[stName].z + ux; st.w = b[stName].w + uy;
+        }
+        continue;
+      }
       if (d.propertyType === 0) {
         // float property driver: node "CusAnimMat_<mat>_F_<ShaderProperty>", value = translate.x (Maya space) * 100
         const fm = node.name.match(/_F_(.+)$/);

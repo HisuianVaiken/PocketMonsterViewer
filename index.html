@@ -146,6 +146,7 @@
       <label class="check"><input type="checkbox" id="vGrid" checked> Ground grid</label>
       <label class="check"><input type="checkbox" id="vBones"> Show skeleton</label>
       <label class="check"><input type="checkbox" id="vRotate"> Turntable</label>
+      <label class="check"><input type="checkbox" id="vTransp"> Transparent background</label>
       <div class="btns" style="margin-top:6px"><button id="bFrame">Frame model</button><button id="bShot">Screenshot</button></div>
     </section>
     <section>
@@ -187,7 +188,7 @@ const params = new URLSearchParams(location.search);
 
 // ---------------------------------------------------------------- renderer / scene
 const canvas = $('c');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, stencil: true, preserveDrawingBuffer: true });
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, stencil: true, preserveDrawingBuffer: true, alpha: true });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.outputColorSpace = THREE.LinearSRGBColorSpace;  // Unity shaders already output display values
 const scene = new THREE.Scene();
@@ -996,7 +997,15 @@ if (!/ModelViewerApp/.test(navigator.userAgent) && 'serviceWorker' in navigator 
 }
 $('bShot').onclick = () => {
   const a = document.createElement('a'); a.download = (current?.name || 'model') + '.png';
-  a.href = canvas.toDataURL('image/png'); a.click();
+  if ($('vTransp').checked) {
+    const gridVisible = grid.visible;
+    grid.visible = false;
+    renderer.setClearColor($('bg').value, 0); renderer.render(scene, camera);
+    a.href = canvas.toDataURL('image/png');
+    grid.visible = gridVisible;
+    renderer.setClearColor($('bg').value, 1); renderer.render(scene, camera);
+  } else a.href = canvas.toDataURL('image/png');
+  a.click();
 };
 
 // ---------------------------------------------------------------- export animation (GIF / WebM / MP4)
